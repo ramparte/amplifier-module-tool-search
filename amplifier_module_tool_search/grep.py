@@ -166,6 +166,16 @@ PAGINATION:
         # Configurable default limits (can override per-mode defaults)
         self.default_limits = {**self.DEFAULT_LIMITS, **config.get("default_limits", {})}
 
+        # Byte-size caps for "content" mode results. These bound the payload size
+        # independently of the entry-count limit (head_limit), preventing a small
+        # number of very long single-line matches (e.g. minified files or
+        # single-line JSON logs) from producing multi-megabyte results.
+        # max_content_length: max bytes kept per matched line's content field.
+        # max_total_payload_bytes: max total bytes across all returned content.
+        # Set either to 0 to disable that cap.
+        self.max_content_length = config.get("max_content_length", 2 * 1024)  # 2KB per match
+        self.max_total_payload_bytes = config.get("max_total_payload_bytes", 256 * 1024)  # 256KB total
+
         # Check if ripgrep is available
         rg_path = shutil.which("rg")
         if rg_path:
@@ -411,11 +421,20 @@ PAGINATION:
                 if head_limit > 0:
                     formatted_results = formatted_results[:head_limit]
 
+                # Bound per-match and total content size. This is independent of
+                # the entry-count cap above and prevents a few very long lines
+                # from ballooning the payload into millions of tokens.
+                formatted_results, content_truncated, payload_capped = self._apply_content_caps(formatted_results)
+
                 output["total_matches"] = total_matches
                 output["matches_count"] = len(formatted_results)
                 output["results"] = formatted_results
                 if total_matches > len(formatted_results):
                     output["results_capped"] = True
+                if content_truncated:
+                    output["content_truncated"] = True
+                if payload_capped:
+                    output["payload_capped"] = True
 
             elif output_mode == "files_with_matches":
                 # Parse plain text output (one file per line)
@@ -586,11 +605,18 @@ PAGINATION:
                 if head_limit > 0:
                     all_results = all_results[:head_limit]
 
+                # Bound per-match and total content size (see ripgrep path above).
+                all_results, content_truncated, payload_capped = self._apply_content_caps(all_results)
+
                 output["total_matches"] = total_matches
                 output["matches_count"] = len(all_results)
                 output["results"] = all_results
                 if total_matches > len(all_results):
                     output["results_capped"] = True
+                if content_truncated:
+                    output["content_truncated"] = True
+                if payload_capped:
+                    output["payload_capped"] = True
 
             elif output_mode == "files_with_matches":
                 # Find files that contain matches
@@ -719,6 +745,68 @@ PAGINATION:
                 return len(regex.findall(content))
         except Exception:
             return 0
+
+    def _truncate_content(self, text: str) -> tuple[str, bool]:
+        """Truncate a single content string to ``max_content_length`` bytes.
+
+        Returns ``(possibly_truncated_text, was_truncated)``. Truncation is
+        UTF-8 safe and appends a marker noting how many bytes were omitted.
+        """
+        limit = self.max_content_length
+        if limit <= 0:
+            return text, False
+        encoded = text.encode("utf-8")
+        if len(encoded) <= limit:
+            return text, False
+        truncated = encoded[:limit].decode("utf-8", errors="ignore")
+        omitted = len(encoded) - len(truncated.encode("utf-8"))
+        return f"{truncated}\u2026[truncated {omitted} bytes]", True
+
+    def _apply_content_caps(self, results: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool, bool]:
+        """Bound the size of "content" mode results.
+
+        Applies two independent caps:
+          1. Per-match: each entry's ``content`` (and any context-line content)
+             is truncated to ``max_content_length`` bytes.
+          2. Total: entries are dropped once the accumulated content exceeds
+             ``max_total_payload_bytes`` (at least one entry is always kept).
+
+        Returns ``(kept_results, content_truncated, payload_capped)``.
+        """
+        content_truncated = False
+        payload_capped = False
+        total_bytes = 0
+        max_total = self.max_total_payload_bytes
+        kept: list[dict[str, Any]] = []
+
+        for result in results:
+            content: str = result.get("content", "")
+            new_content, was_trunc = self._truncate_content(content)
+            if was_trunc:
+                result["content"] = new_content
+                content_truncated = True
+            entry_bytes = len(new_content.encode("utf-8"))
+
+            # Context lines (from -C/-A/-B) also carry content that must be bounded.
+            context_lines: list[dict[str, Any]] = result.get("context") or []
+            for ctx in context_lines:
+                ctx_content: str = ctx.get("content", "")
+                new_ctx, ctx_trunc = self._truncate_content(ctx_content)
+                if ctx_trunc:
+                    ctx["content"] = new_ctx
+                    content_truncated = True
+                entry_bytes += len(new_ctx.encode("utf-8"))
+
+            # Enforce the total payload ceiling. Always keep at least one entry so
+            # the caller still receives a (bounded) result rather than nothing.
+            if max_total > 0 and kept and total_bytes + entry_bytes > max_total:
+                payload_capped = True
+                break
+
+            total_bytes += entry_bytes
+            kept.append(result)
+
+        return kept, content_truncated, payload_capped
 
     def _search_file_content(
         self, file_path: Path, regex: re.Pattern[str], show_line_numbers: bool, context_before: int, context_after: int
