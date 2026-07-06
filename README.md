@@ -59,6 +59,11 @@ modules:
     config:
       working_dir: "."   # Working directory (defaults to session.working_dir capability)
       max_results: 500   # Maximum results to return
+      # Byte-size caps for "content" mode (independent of the entry-count limit).
+      # These prevent a few very long single-line matches (minified files,
+      # single-line JSON logs) from producing multi-megabyte payloads.
+      max_content_length: 2048         # Max bytes kept per matched line (0 disables)
+      max_total_payload_bytes: 262144  # Max total content bytes returned (0 disables)
 ```
 
 > **Note**: If `working_dir` is not set in config, the module uses the `session.working_dir` coordinator capability if available, falling back to `Path.cwd()`. This enables correct behavior in server/web deployments.
